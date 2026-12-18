@@ -357,9 +357,9 @@ struct HandsFreeVAD: Equatable, Sendable {
     init(
         sampleRate: Int = 24_000,
         preRollMs: Double = 320,
-        onsetHoldMs: Double = 100,
-        minSpeechMs: Double = 200,
-        silenceEndMs: Double = 750,
+        onsetHoldMs: Double = 80,
+        minSpeechMs: Double = 160,
+        silenceEndMs: Double = 450,
         maxUtteranceMs: Double = 30_000,
         minNoiseFloor: Double = 0.002,
         maxNoiseFloor: Double = 0.04,
@@ -864,6 +864,7 @@ final class PolarisBridge {
             self?.writer.emit("guide_mark", fields: f)
         }
         s.events.task = { [weak self] t in
+            self?.clearVadTranscribing()
             var f: [String: JSONValue] = [
                 "taskId": .string(t.task_id),
                 "state": .string(t.state),

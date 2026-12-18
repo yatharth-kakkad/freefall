@@ -226,8 +226,7 @@ private func makePCMChunk(amplitude: Int16, durationMs: Int = 40, sampleRate: In
             #expect(vad.state == .idle)
         }
 
-        // 2. Brief noise spike (80 ms < 100 ms) is ignored
-        #expect(vad.process(loud) == .none)
+        // 2. Brief noise spike (40 ms < 80 ms) is ignored
         #expect(vad.process(loud) == .none)
         #expect(vad.process(quiet) == .none)
         #expect(vad.state == .idle)
@@ -238,26 +237,25 @@ private func makePCMChunk(amplitude: Int16, durationMs: Int = 40, sampleRate: In
             #expect(vad.process(c) == .none)
         }
 
-        // 4. Sustained speech >= 100 ms (3 x 40 ms = 120 ms) flushes pre-roll + onset chunks
-        let onsetChunks = (1...3).map { makePCMChunk(amplitude: Int16(4000 + $0), durationMs: 40) }
+        // 4. Sustained speech >= 80 ms (2 x 40 ms = 80 ms) flushes pre-roll + onset chunks
+        let onsetChunks = (1...2).map { makePCMChunk(amplitude: Int16(4000 + $0), durationMs: 40) }
         #expect(vad.process(onsetChunks[0]) == .none)
-        #expect(vad.process(onsetChunks[1]) == .none)
-        let startAction = vad.process(onsetChunks[2])
+        let startAction = vad.process(onsetChunks[1])
         #expect(startAction == .startUtterance(preRollChunks + onsetChunks))
         #expect(vad.state == .speaking)
 
-        // 5. Continue speech to >= 200 ms total speech (3 more chunks = 240 ms)
+        // 5. Continue speech to >= 160 ms total speech (3 more chunks = 200 ms)
         for _ in 0..<3 {
             #expect(vad.process(loud) == .continueUtterance(loud))
         }
 
-        // 6. Silence < 750 ms (18 x 40 ms = 720 ms) keeps utterance open
-        for _ in 0..<18 {
+        // 6. Silence < 450 ms (11 x 40 ms = 440 ms) keeps utterance open
+        for _ in 0..<11 {
             #expect(vad.process(quiet) == .continueUtterance(quiet))
             #expect(vad.state == .speaking)
         }
 
-        // 7. 19th silent chunk (760 ms >= 750 ms) ends utterance and returns to idle
+        // 7. 12th silent chunk (480 ms >= 450 ms) ends utterance and returns to idle
         #expect(vad.process(quiet) == .endUtterance(quiet))
         #expect(vad.state == .idle)
 
@@ -303,9 +301,8 @@ private func makePCMChunk(amplitude: Int16, durationMs: Int = 40, sampleRate: In
         bridge.handleLine(#"{"type":"handsfree_start"}"#)
         #expect(fakeMic.starts == 1)
 
-        // Brief spike (< 100 ms) does not trigger beginTalk or endAudio
+        // Brief spike (40 ms < 80 ms) does not trigger beginTalk or endAudio
         for _ in 0..<8 { fakeMic.onChunk?(quiet) }
-        fakeMic.onChunk?(loud)
         fakeMic.onChunk?(loud)
         fakeMic.onChunk?(quiet)
         #expect(s.talkPCM.isEmpty)
@@ -317,8 +314,8 @@ private func makePCMChunk(amplitude: Int16, durationMs: Int = 40, sampleRate: In
         #expect(s.talkPCM.count == 14 * quiet.count)
         #expect(sentEvents.filter { $0.type == EventType.inputAudioEnd }.isEmpty)
 
-        // 750 ms+ silence (19 x 40 ms = 760 ms) fires endAudio
-        for _ in 0..<19 { fakeMic.onChunk?(quiet) }
+        // 450 ms+ silence (12 x 40 ms = 480 ms) fires endAudio
+        for _ in 0..<12 { fakeMic.onChunk?(quiet) }
         #expect(sentEvents.filter { $0.type == EventType.inputAudioEnd }.count == 1)
 
         // While gated transcribing, new speech does not start another utterance
@@ -329,7 +326,7 @@ private func makePCMChunk(amplitude: Int16, durationMs: Int = 40, sampleRate: In
         // Receiving a transcript clears the transcribing gate so next utterance works immediately
         s.events.liveTranscript(LiveTranscript(role: "user", text: "open notes", final: true))
         for _ in 0..<6 { fakeMic.onChunk?(loud) }
-        for _ in 0..<19 { fakeMic.onChunk?(quiet) }
+        for _ in 0..<12 { fakeMic.onChunk?(quiet) }
         #expect(sentEvents.filter { $0.type == EventType.inputAudioEnd }.count == 2)
 
         // 8 s safety timeout also clears the transcribing gate even without server events

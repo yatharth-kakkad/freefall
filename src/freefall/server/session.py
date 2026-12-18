@@ -749,7 +749,7 @@ class Session:
                 await self.stop()
                 return
             if not self.guard_tripped():
-                await self.start(text, user=True)  # spoken by the user
+                await self._steer_or_start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:
             await self.audio_error(
                 _fit(
@@ -886,7 +886,10 @@ class Session:
                     self.request_pointer = _point(d.get("pointer"))
                     # Typed by the user, unless it is a History replay: a replayed
                     # title may be model text, so it never becomes a user task.
-                    await self.start(d["text"], user=not replay)
+                    if not replay:
+                        await self._steer_or_start(d["text"], user=True)
+                    else:
+                        await self.start(d["text"], user=False)
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
@@ -1168,6 +1171,16 @@ class Session:
         if vendor is not None and self.cfg.api_key(vendor) is None:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
+
+    async def _steer_or_start(self, text: str, *, user: bool = True):
+        """Start a user instruction, cleanly interrupting an active turn when
+        this session is owned by Polaris (`owner_verified`) so voice/text
+        steering works instead of failing with 'busy'."""
+        if self.owner and self.turn_busy():
+            await self.stop(notify=False)
+            # Keep the latest frame immediately usable for the steered turn.
+            self.fresh_after = None
+        return await self.start(text, user=user)
 
     async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
         """user=True only for tasks the user started in the app (typed, spoken,

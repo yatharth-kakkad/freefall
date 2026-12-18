@@ -315,3 +315,39 @@ def test_polaris_packager_pins_symlinks_manifest_and_deterministic_tar(tmp_path)
         assert all(not m.issym() and not m.islnk() for m in members)
         names = {m.name for m in members}
         assert {"freefall-client", "brain/python/bin/python3.13", "build.json"} <= names
+
+
+def test_owner_verified_session_steers_active_task_instead_of_busy_error():
+    async def run():
+        ws = _FakeWS()
+        cfg = Config(provider="fake:demo", decider="local", confirmations=False)
+        sess = Session(cfg, ws)
+        ws.session = sess
+        sess.owner = True
+        sess.mode = "dry-run"
+        sess.modes = {"dry-run"}
+
+        # Simulate an active in-flight task
+        gate = asyncio.Event()
+        async def stalled_job():
+            await gate.wait()
+
+        sess.job = asyncio.create_task(stalled_job())
+        assert sess.turn_busy()
+
+        # Spoken steering while busy must cleanly stop the old task and start the new one
+        # (never emitting 'Speech recognized. Task did not start.').
+        async def fake_transcribe(_pcm):
+            return "scroll down"
+
+        sess.transcribe = fake_transcribe  # type: ignore[method-assign]
+        # Non-silent PCM so heard_speech() returns True
+        pcm = (b"\x00\x20" * 4800)
+        await sess.listen(pcm)
+        errors = [e for e in ws.events if e.get("type") == "error"]
+        assert not errors, f"unexpected error during voice steering: {errors}"
+        transcripts = [e for e in ws.events if e.get("type") == "live.transcript"]
+        assert any(t["data"]["text"] == "scroll down" for t in transcripts)
+        await sess.close()
+
+    asyncio.run(run())
