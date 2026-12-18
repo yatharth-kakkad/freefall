@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import AsyncIterator, Sequence
 
 from ._http import sse_json
@@ -35,10 +36,11 @@ class AnthropicProvider:
     supports_images = True
     supports_audio_in = False
 
-    def __init__(self, model: str, api_key: str | None, base_url: str):
+    def __init__(self, model: str, api_key: str | None, base_url: str, oauth_token: str | None = None):
         self.model = model
         self.name = f"anthropic:{model}"
         self._key = api_key
+        self._oauth_token = oauth_token
         self.base_url = base_url
         self.timing = StreamTiming()
 
@@ -50,10 +52,18 @@ class AnthropicProvider:
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
     ) -> AsyncIterator[str]:
-        if not self._key:
+        oauth_token = self._oauth_token or os.environ.get("ANTHROPIC_OAUTH_TOKEN")
+        if oauth_token:
+            headers = {
+                "Authorization": f"Bearer {oauth_token}",
+                "anthropic-version": API_VERSION,
+                "content-type": "application/json",
+            }
+        elif self._key:
+            headers = {"x-api-key": self._key, "anthropic-version": API_VERSION, "content-type": "application/json"}
+        else:
             raise ProviderError("no Anthropic API key (set ANTHROPIC_API_KEY)")
         self.timing = StreamTiming()
-        headers = {"x-api-key": self._key, "anthropic-version": API_VERSION, "content-type": "application/json"}
         payload = build_payload(self.model, messages, images, max_tokens)
         async for ev in sse_json(
             f"{self.base_url}/messages",
@@ -79,6 +89,7 @@ class AnthropicProvider:
             elif kind == "message_start":
                 usage = ev.get("message", {}).get("usage", {})
                 self.timing.input_tokens = usage.get("input_tokens")
+                self.timing.cached_tokens = usage.get("cache_read_input_tokens")
             elif kind == "message_delta":
                 self.timing.output_tokens = ev.get("usage", {}).get("output_tokens")
                 if (ev.get("delta") or {}).get("stop_reason") == "max_tokens":

@@ -189,6 +189,7 @@ fn brain_payloads_round_trip_with_every_field() {
     let s = spec();
     check::<SafetyEvent>(&s, "SafetyEvent");
     check::<ClockReport>(&s, "ClockReport");
+    check::<UsageEvent>(&s, "UsageEvent");
     check::<InkDraw>(&s, "InkDraw");
     check::<LiveState>(&s, "LiveState");
     check::<LiveTranscript>(&s, "LiveTranscript");

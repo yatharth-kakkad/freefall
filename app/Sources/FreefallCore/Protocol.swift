@@ -40,6 +40,7 @@ public enum EventType {
     public static let say = "say"
     public static let taskUpdated = "task.updated"
     public static let clockReport = "clock.report"
+    public static let usage = "usage"
     public static let error = "error"
 }
 
@@ -686,6 +687,24 @@ public struct ClockReport: Codable, Equatable, Sendable {
     public var disp: Double?
     public var app: Double?
     public var fb: Double?
+}
+
+public struct UsageEvent: Codable, Equatable, Sendable {
+    public var provider: String
+    public var model: String
+    public var input_tokens: Int?
+    public var output_tokens: Int?
+    public var cached_tokens: Int?
+    public var cost_usd: Double?
+    public init(provider: String, model: String, input_tokens: Int? = nil, output_tokens: Int? = nil,
+                cached_tokens: Int? = nil, cost_usd: Double? = nil) {
+        self.provider = provider
+        self.model = model
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.cached_tokens = cached_tokens
+        self.cost_usd = cost_usd
+    }
 }
 
 public struct ErrorEvent: Codable, Equatable, Sendable {

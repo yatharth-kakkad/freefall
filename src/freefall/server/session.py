@@ -257,6 +257,46 @@ LIVE_TOOL_STOP_WAIT_S = 2.0
 MAX_TALK_S = 120
 
 
+class _UsageTelemetry:
+    """Forwards Brain telemetry to the session's Telemetry log and emits wire `usage` events."""
+
+    def __init__(self, session, provider, inner):
+        self._session = session
+        self._provider = provider
+        self._inner = inner
+
+    def event(self, type_: str, **fields) -> None:
+        if self._inner is not None:
+            self._inner.event(type_, **fields)
+        if type_ != "turn_done":
+            return
+        pt = getattr(self._provider, "timing", None)
+        input_tokens = fields.get("input_tokens")
+        if input_tokens is None:
+            input_tokens = getattr(pt, "input_tokens", None)
+        output_tokens = fields.get("output_tokens")
+        if output_tokens is None:
+            output_tokens = getattr(pt, "output_tokens", None)
+        cached_tokens = fields.get("cached_tokens")
+        if cached_tokens is None:
+            cached_tokens = getattr(pt, "cached_tokens", None)
+        cost_usd = fields.get("cost_usd")
+        if cost_usd is None:
+            cost_usd = getattr(pt, "cost_usd", None)
+        if all(v is None for v in (input_tokens, output_tokens, cached_tokens, cost_usd)):
+            return
+        spec = getattr(self._provider, "name", "") or ""
+        provider_name, _, model_name = spec.partition(":")
+        self._session._schedule_usage(
+            provider=provider_name or "unknown",
+            model=model_name or provider_name or "unknown",
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_tokens=cached_tokens,
+            cost_usd=cost_usd,
+        )
+
+
 class Session:
     def __init__(self, cfg, ws=None, task_ids=None):
         self.ws = ws
@@ -386,6 +426,7 @@ class Session:
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
         self.request_pointer = None  # {x, y} global points sent with the current request
         self.telemetry = None  # also set by the bench for planner runs
+        self._usage_tasks: set[asyncio.Task] = set()
         if getattr(cfg, "log_sessions", False):
             from ..telemetry import Telemetry
 
@@ -411,6 +452,38 @@ class Session:
         if self.ws is not None and payload:
             self.media_seq += 1
             await self.ws.send(HEADER.pack(kind, self.clock.now(), self.media_seq) + payload)
+
+    async def emit_usage(
+        self,
+        *,
+        provider: str,
+        model: str,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        cached_tokens: int | None = None,
+        cost_usd: float | None = None,
+    ):
+        with suppress(Exception):
+            await self.emit(
+                "usage",
+                provider=provider,
+                model=model,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cached_tokens=cached_tokens,
+                cost_usd=cost_usd,
+            )
+
+    def _schedule_usage(self, **kwargs):
+        if self.ws is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.emit_usage(**kwargs))
+        self._usage_tasks.add(task)
+        task.add_done_callback(self._usage_tasks.discard)
 
     async def label(self, value):
         if value in ("Paused", "Listening"):
@@ -995,8 +1068,9 @@ class Session:
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
+        provider_obj = model or get_provider(provider or cfg.provider, cfg)
         b = SessionBrain(
-            provider=model or get_provider(provider or cfg.provider, cfg),
+            provider=provider_obj,
             decider=decision,
             ring=self.ring,
             executor=sink,
@@ -1007,7 +1081,7 @@ class Session:
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
             elements=self.elements if self.target_app and not self.local else None,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
-            telemetry=self.telemetry,
+            telemetry=_UsageTelemetry(self, provider_obj, self.telemetry),
             frames_held=lambda: self.frames_held,
             frame_ready=lambda f: self.frame_hold(f) is None and (self.fresh_after is None or f.t > self.fresh_after),
             config=BrainConfig(

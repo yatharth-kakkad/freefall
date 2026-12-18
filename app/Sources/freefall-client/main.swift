@@ -66,8 +66,10 @@ usage: freefall-client <command> [options]
   elements      print the element table the client sends; act on it by id
   overlay-demo  show the overlay states (companion, bubble, pill, ink)
   draw-shots    render every drawing over FixtureApp offscreen (PNG files)
+  polaris       headless NDJSON bridge for Polaris
   doctor       check permissions and displays
   update       check, download, install or roll back an update
+  --version    print client version
 """
 
 var argv = Array(CommandLine.arguments.dropFirst())
@@ -123,6 +125,10 @@ case "doctor":
     Doctor.run()
 case "connect":
     Connect.run(args)
+case "polaris":
+    PolarisBridgeCommand.run(args)
+case "--version", "-V", "version":
+    print("freefall-client \(Freefall.version)")
 case "overlay-demo":
     OverlayDemo.run(args)
 case "draw-shots":

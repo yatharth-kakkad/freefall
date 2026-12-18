@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from typing import AsyncIterator, Sequence
 
@@ -91,10 +92,18 @@ class GeminiProvider:
     # converts them to the frame's pixels (commands.grid_to_frame).
     coordinate_space = "norm1000"
 
-    def __init__(self, model: str, api_key: str | None, base_url: str, thinking: dict | None | str = "auto"):
+    def __init__(
+        self,
+        model: str,
+        api_key: str | None,
+        base_url: str,
+        thinking: dict | None | str = "auto",
+        oauth_token: str | None = None,
+    ):
         self.model = model.removeprefix("models/")
         self.name = f"gemini:{self.model}"
         self._key = api_key
+        self._oauth_token = oauth_token
         self.base_url = base_url
         # Flash models think by default; for a control loop latency matters more.
         self.thinking = default_thinking(self.model) if thinking == "auto" else thinking
@@ -108,10 +117,14 @@ class GeminiProvider:
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
     ) -> AsyncIterator[str]:
-        if not self._key:
+        oauth_token = self._oauth_token or os.environ.get("GEMINI_OAUTH_TOKEN")
+        if oauth_token:
+            headers = {"Authorization": f"Bearer {oauth_token}", "content-type": "application/json"}
+        elif self._key:
+            headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
+        else:
             raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
-        headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
         self.timing = StreamTiming()
         payload = build_payload(messages, images, max_tokens, self.thinking)
         retried = False
@@ -147,6 +160,7 @@ class GeminiProvider:
                     if usage:
                         self.timing.input_tokens = usage.get("promptTokenCount")
                         self.timing.output_tokens = usage.get("candidatesTokenCount")
+                        self.timing.cached_tokens = usage.get("cachedContentTokenCount")
             except ProviderError as exc:
                 if not yielded and _drop_thinking_for_retry(payload, exc):
                     retried = True

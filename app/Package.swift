@@ -77,7 +77,7 @@ let package = Package(
         .testTarget(name: "FreefallAppTests", dependencies: ["FreefallApp"], swiftSettings: testSwift, linkerSettings: testLink),
         .testTarget(name: "FreefallCoreTests", dependencies: ["FreefallCore"], swiftSettings: testSwift, linkerSettings: testLink),
         .testTarget(
-            name: "FreefallClientTests", dependencies: ["FreefallCore", "FreefallClient"],
+            name: "FreefallClientTests", dependencies: ["FreefallCore", "FreefallClient", "freefall-client"],
             swiftSettings: testSwift, linkerSettings: testLink),
     ]
 )

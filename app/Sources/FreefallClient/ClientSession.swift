@@ -110,6 +110,11 @@ public struct SessionEvents {
     public var axQuery: (AXQuery, Int, Double) -> Void = { _, _, _ in }  // (query, elements, ms)
     /// A point or ink line was shown on the overlay.
     public var guide: (GuideMark) -> Void = { _ in }
+    public var confirm: ((_ id: String, _ summary: String, _ countdownS: Double) -> Void)? = nil
+    public var pointer: ((_ kind: String, _ x: Double, _ y: Double, _ actionKind: String?) -> Void)? = nil
+    public var nack: ((_ reason: String) -> Void)? = nil
+    public var micLevel: ((Double) -> Void)? = nil
+    public var usage: ((UsageEvent) -> Void)? = nil
     public init() {}
 }
 
@@ -133,6 +138,9 @@ public final class ClientSession {
     public private(set) var stopped = false
     private var planning = false
     private var takeoverPending = false
+    private var previewActive = false
+    private let micLevelLock = NSLock()
+    private var lastMicLevelAt: Double = -.infinity
     var acceptsTakeover: Bool {
         config.interruptsOnInput && !takeoverPending && !stopped &&
             (planning || busy || !executor.held.isEmpty)
@@ -516,7 +524,37 @@ public final class ClientSession {
     public func sendAudio(_ chunk: Data, seq: UInt32) {
         guard mayTalk else { return }
         talk.keep(chunk)
+        if events.micLevel != nil, chunk.count >= 2 {
+            let count = chunk.count / 2
+            var samples = [Int16](repeating: 0, count: count)
+            chunk.withUnsafeBytes { raw in
+                for i in 0..<count {
+                    let lo = UInt16(raw[i * 2])
+                    let hi = UInt16(raw[i * 2 + 1])
+                    samples[i] = Int16(bitPattern: lo | (hi << 8))
+                }
+            }
+            reportMicLevel(AudioLevel.level(samples))
+        }
         connection.send(media: MediaFrame(kind: .pcm16, ts: clock.now(), seq: seq, payload: chunk))
+    }
+
+    /// Report mic RMS level (0...1), throttled to ~50 ms and delivered on the main queue.
+    public func reportMicLevel(_ level: Double) {
+        guard events.micLevel != nil else { return }
+        let now = clock.now()
+        let shouldEmit = micLevelLock.withLock { () -> Bool in
+            guard now - lastMicLevelAt >= 0.05 else { return false }
+            lastMicLevelAt = now
+            return true
+        }
+        guard shouldEmit else { return }
+        let clamped = min(1, max(0, level))
+        if Thread.isMainThread {
+            events.micLevel?(clamped)
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.events.micLevel?(clamped) }
+        }
     }
 
     /// This push to talk's audio, kept on this Mac only for the on-device
@@ -580,6 +618,7 @@ public final class ClientSession {
 
     /// Push to talk pressed (not Live, which streams continuously).
     public func beginTalk() {
+        micLevelLock.withLock { lastMicLevelAt = -.infinity }
         talk.begin(keeping: config.onDeviceSpeech != nil)
     }
 
@@ -597,6 +636,11 @@ public final class ClientSession {
     /// Planner context from the local memory ("" clears it on the brain).
     public func setMemory(_ text: String) {
         send(EventType.memorySet, ["text": text.prefixScalars(WireLimits.memoryChars)])  // the brain refuses longer
+    }
+
+    /// Answer a pending confirmation prompt (used by headless hosts without an overlay).
+    public func replyConfirm(id: String, approved: Bool) {
+        send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: approved))
     }
 
     /// Ask the brain to type `text` into the focused field. It runs as a
@@ -635,6 +679,7 @@ public final class ClientSession {
     /// Start the always-on live session (voice + screen). Audio then goes to
     /// the live model continuously via `sendAudio`; no `endAudio` needed.
     public func startLive(provider: String? = nil) {
+        micLevelLock.withLock { lastMicLevelAt = -.infinity }
         stopped = false
         tap?.resetKillSwitch()
         send(EventType.liveStart, LiveStart(provider: provider, speak: speakLive))
@@ -932,7 +977,11 @@ public final class ClientSession {
                 events.safety(s, env.type == EventType.safetyFinished)
                 // Blocked, or allowed and then not sent after all (stale target,
                 // repeat guard): no click comes, so the Drop goes back now.
-                if s.outcome == "block" || s.withdrawn == true { overlay?.model.cancelPreview() }
+                if s.outcome == "block" || s.withdrawn == true {
+                    overlay?.model.cancelPreview()
+                    previewActive = false
+                    events.pointer?("cancel", 0, 0, nil)
+                }
                 if s.outcome == "block" { overlay?.model.showError(s.reason ?? "Blocked for safety") }  // showError fits it in 40
             }
         case EventType.confirmRequest:
@@ -970,6 +1019,8 @@ public final class ClientSession {
             }
         case EventType.clockReport:
             if let c = try? env.payload(ClockReport.self) { events.clock(c) }
+        case EventType.usage:
+            if let u = try? env.payload(UsageEvent.self) { events.usage?(u) }
         case EventType.error:
             if let e = try? env.payload(ErrorEvent.self) {
                 if e.code == "audio", e.speech_fallback == true, config.onDeviceSpeech != nil {
@@ -996,9 +1047,11 @@ public final class ClientSession {
     /// out confirmation, a withdrawn line or Stop takes it back
     /// (`BuddyModel.cancelPreview`).
     func preview(_ s: SafetyEvent) {
-        guard !takeoverPending, !stopped, config.flyToTargets, let o = overlay,
+        guard !takeoverPending, !stopped, config.flyToTargets,
               let p = Self.previewPoint(s, mapping: s.frame_seq.flatMap { frames[$0] } ?? latest) else { return }
-        o.model.preview(to: p)
+        overlay?.model.preview(to: p)
+        previewActive = true
+        events.pointer?("preview", Double(p.x), Double(p.y), nil)
     }
 
     /// The global point a `computer.safety.started` target names, or nil.
@@ -1017,9 +1070,11 @@ public final class ClientSession {
     }
 
     func confirm(_ r: ConfirmRequest) {
+        let wait = Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown)
         if let o = overlay {
-            o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
-                                   countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
+            o.model.requestConfirm(id: r.confirm_id, summary: r.summary, countdown: wait)
+        } else if let onConfirm = events.confirm {
+            onConfirm(r.confirm_id, r.summary, wait)
         } else {
             let ok = config.autoConfirm ?? false
             events.log("confirmation \(ok ? "approved" : "denied") by --confirm policy")
@@ -1269,9 +1324,11 @@ public final class ClientSession {
             return
         }
         // The action runs now; the Drop flies to the target alongside it.
-        if let pt = command.point, let m = mapping, let o = overlay, config.flyToTargets {
+        if let pt = command.point, let m = mapping, config.flyToTargets {
             let g = m.toGlobal(Double(pt.x), Double(pt.y))
-            o.model.fly(to: CGPoint(x: g.x, y: g.y))
+            overlay?.model.fly(to: CGPoint(x: g.x, y: g.y))
+            previewActive = false
+            events.pointer?("act", g.x, g.y, command.verb)
         }
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
@@ -1295,8 +1352,10 @@ public final class ClientSession {
             return
         }
         let mapping = latest
-        if let o = overlay, let c = entry.snapshot.center, config.flyToTargets, !command.isShow {
-            o.model.fly(to: CGPoint(x: c.x, y: c.y))
+        if let c = entry.snapshot.center, config.flyToTargets, !command.isShow {
+            overlay?.model.fly(to: CGPoint(x: c.x, y: c.y))
+            previewActive = false
+            events.pointer?("act", c.x, c.y, command.verb)
         }
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
@@ -1366,6 +1425,10 @@ public final class ClientSession {
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
         planning = false
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop
+        if previewActive || scope != nil {
+            previewActive = false
+            events.pointer?("cancel", 0, 0, nil)
+        }
         let ids = ([inFlight] + queue.map { Optional($0) }).compactMap { $0?.cmd_id }
         queue.removeAll()
         insertPending = false
@@ -1385,6 +1448,7 @@ public final class ClientSession {
             if scope == .userInput { takeoverPending = true }
             send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released))
             events.log("nack \(scope.rawValue) cmds=\(ids) released=\(released)")
+            events.nack?(scope == .userInput ? "user_input" : scope.rawValue)
         }
     }
 
