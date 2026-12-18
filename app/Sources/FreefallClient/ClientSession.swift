@@ -612,6 +612,7 @@ public final class ClientSession {
             saidOnDeviceNotice = true
             overlay?.model.say(SpeechFallback.notice)
         }
+        events.liveTranscript(LiveTranscript(role: "user", text: text, final: true))
         resumeInput()
         send(EventType.inputTextAppend, InputTextAppend(text: text, spoken: true))
     }

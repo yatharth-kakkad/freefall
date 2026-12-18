@@ -98,4 +98,6 @@ def test_error_after_transcription_does_not_blame_speech(session, text, action, 
     with patch.object(session, action, side_effect=RuntimeError("HTTP 503 private planner error")) as attempt:
         asyncio.run(session.listen(SPEECH))
         attempt.assert_awaited_once()
-    session.emit.assert_awaited_once_with("error", code="audio", message=message)
+    assert session.emit.await_count == 2
+    session.emit.assert_any_await("live.transcript", role="user", text=text, final=True)
+    session.emit.assert_any_await("error", code="audio", message=message)

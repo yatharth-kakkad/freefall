@@ -228,6 +228,40 @@ def test_session_emits_schema_valid_usage_event_and_forwards_telemetry():
     assert any(t == "turn_done" for t, _ in rows)
 
 
+def test_session_listen_emits_live_transcript_on_ptt(monkeypatch):
+    from freefall.server import session as session_mod
+
+    class _FakeSTT:
+        async def transcribe(self, pcm, rate):
+            return "open safari"
+
+    monkeypatch.setattr(session_mod, "make_stt", lambda *_a, **_k: _FakeSTT())
+
+    async def run():
+        ws = _FakeWS()
+        s = Session(Config(stt="openai:gpt-4o-mini-transcribe", provider="fake:demo", decider="fake"), ws)
+        ws.session = s
+        started: list[tuple[str, bool]] = []
+
+        async def fake_start(text, user=False):
+            started.append((text, user))
+
+        s.start = fake_start
+        await s.create(SPEC["$defs"]["SessionCreate"]["examples"][0])
+        voiced = b"\x00\x30" * 24000
+        await s.listen(voiced)
+        await s.close()
+        return ws.events, started
+
+    events, started = asyncio.run(run())
+    transcript_events = [e for e in events if e["type"] == "live.transcript"]
+    assert len(transcript_events) == 1
+    ev = transcript_events[0]
+    assert not list(VALIDATOR.iter_errors(ev)), list(VALIDATOR.iter_errors(ev))
+    assert ev["data"] == {"role": "user", "text": "open safari", "final": True}
+    assert started == [("open safari", True)]
+
+
 # ------------------------------------------------------------------ Packager unit tests
 def test_polaris_packager_pins_symlinks_manifest_and_deterministic_tar(tmp_path):
     sys.path.insert(0, str(ROOT / "scripts"))

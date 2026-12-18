@@ -235,6 +235,11 @@ public struct LiveTranscript: Codable, Equatable, Sendable {
     public var role: String  // user | agent
     public var text: String
     public var final: Bool?
+    public init(role: String, text: String, final: Bool? = nil) {
+        self.role = role
+        self.text = text
+        self.final = final
+    }
 }
 
 public struct LiveActivity: Codable, Equatable, Sendable {

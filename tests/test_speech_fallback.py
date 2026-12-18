@@ -69,7 +69,7 @@ def _started(monkeypatch, cfg):
 def test_a_downloaded_model_on_this_computer_answers_when_the_configured_one_cannot(monkeypatch, exc):
     asked = _route(monkeypatch, _Raises(exc), _Says("open safari"))
     said, events = _started(monkeypatch, Config(stt="openai:gpt-4o-mini-transcribe"))
-    assert said == ["open safari"] and events == []
+    assert said == ["open safari"] and events == [("live.transcript", {"role": "user", "text": "open safari", "final": True})]
     assert asked == ["openai:gpt-4o-mini-transcribe", "parakeet:v3"]
 
 

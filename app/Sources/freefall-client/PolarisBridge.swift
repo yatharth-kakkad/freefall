@@ -2,31 +2,116 @@ import AppKit
 import ApplicationServices
 import AVFoundation
 import CoreGraphics
+import Darwin
 import Foundation
 import FreefallClient
 import FreefallCore
 
 /// Crash-safe macOS cursor visibility guard. Always restores the cursor on exit or signal.
 enum CursorGuard {
+    private typealias CGSDefaultConnectionFn = @convention(c) () -> Int32
+    private typealias CGSSetConnectionPropertyFn = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
+    private typealias CGCursorIsVisibleFn = @convention(c) () -> Int32
+
     private static let lock = NSLock()
+    private static let timerQueue = DispatchQueue(label: "freefall.polaris.cursor")
     nonisolated(unsafe) private static var hiddenFlag = false
+    nonisolated(unsafe) private static var timer: DispatchSourceTimer?
     private static var handlersInstalled = false
     nonisolated(unsafe) static weak var activeSession: ClientSession?
 
+    private static let cgsFunctions: (defaultConn: CGSDefaultConnectionFn, setProp: CGSSetConnectionPropertyFn)? = {
+        guard let handle = dlopen(nil, RTLD_LAZY),
+              let p1 = dlsym(handle, "_CGSDefaultConnection"),
+              let p2 = dlsym(handle, "CGSSetConnectionProperty") else {
+            return nil
+        }
+        return (
+            unsafeBitCast(p1, to: CGSDefaultConnectionFn.self),
+            unsafeBitCast(p2, to: CGSSetConnectionPropertyFn.self)
+        )
+    }()
+
+    private static let cursorIsVisibleFn: CGCursorIsVisibleFn? = {
+        guard let handle = dlopen(nil, RTLD_LAZY),
+              let p = dlsym(handle, "CGCursorIsVisible") else {
+            return nil
+        }
+        return unsafeBitCast(p, to: CGCursorIsVisibleFn.self)
+    }()
+
     static var isHidden: Bool { lock.withLock { hiddenFlag } }
 
-    static func setHidden(_ hide: Bool) {
-        let shouldChange = lock.withLock { () -> Bool in
-            guard hiddenFlag != hide else { return false }
-            hiddenFlag = hide
-            return true
-        }
-        guard shouldChange else { return }
-        if hide {
-            installHandlers()
+    private static func isCursorVisible() -> Bool? {
+        cursorIsVisibleFn.map { $0() != 0 }
+    }
+
+    private static func enableBackgroundCursorControl() {
+        guard let fns = cgsFunctions else { return }
+        let cid = fns.defaultConn()
+        _ = fns.setProp(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue!)
+    }
+
+    private static func hideIfVisible() {
+        if isCursorVisible() == true {
             CGDisplayHideCursor(CGMainDisplayID())
-        } else {
+        }
+    }
+
+    private static func showCursorBounded() {
+        guard cursorIsVisibleFn != nil else {
             CGDisplayShowCursor(CGMainDisplayID())
+            return
+        }
+        for _ in 0..<16 {
+            if isCursorVisible() == true { break }
+            CGDisplayShowCursor(CGMainDisplayID())
+        }
+    }
+
+    private static func startTimerLocked() {
+        timer?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: timerQueue)
+        t.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(200), leeway: .milliseconds(50))
+        t.setEventHandler {
+            lock.withLock {
+                guard hiddenFlag else { return }
+                hideIfVisible()
+            }
+        }
+        timer = t
+        t.resume()
+    }
+
+    private static func stopTimerLocked() {
+        timer?.cancel()
+        timer = nil
+    }
+
+    static func setHidden(_ hide: Bool) {
+        if hide {
+            let shouldStart = lock.withLock { () -> Bool in
+                guard !hiddenFlag else { return false }
+                hiddenFlag = true
+                return true
+            }
+            guard shouldStart else { return }
+            installHandlers()
+            enableBackgroundCursorControl()
+            lock.withLock {
+                guard hiddenFlag else { return }
+                hideIfVisible()
+                startTimerLocked()
+            }
+        } else {
+            let shouldRestore = lock.withLock { () -> Bool in
+                stopTimerLocked()
+                guard hiddenFlag else { return false }
+                hiddenFlag = false
+                return true
+            }
+            guard shouldRestore else { return }
+            showCursorBounded()
         }
     }
 
@@ -40,18 +125,22 @@ enum CursorGuard {
         }
         if install {
             atexit {
+                CursorGuard.timer?.cancel()
+                CursorGuard.timer = nil
                 if CursorGuard.hiddenFlag {
                     CursorGuard.hiddenFlag = false
-                    CGDisplayShowCursor(CGMainDisplayID())
+                    CursorGuard.showCursorBounded()
                 }
                 CursorGuard.activeSession?.executor.releaseAll()
             }
         }
         for sig in [SIGINT, SIGTERM, SIGHUP] {
             signal(sig) { s in
+                CursorGuard.timer?.cancel()
+                CursorGuard.timer = nil
                 if CursorGuard.hiddenFlag {
                     CursorGuard.hiddenFlag = false
-                    CGDisplayShowCursor(CGMainDisplayID())
+                    CursorGuard.showCursorBounded()
                 }
                 CursorGuard.activeSession?.executor.releaseAll()
                 signal(s, SIG_DFL)
@@ -84,6 +173,9 @@ enum PolarisCommand: Equatable, Sendable {
     case confirmReply(id: String, approved: Bool)
     case talkStart
     case talkEnd
+    case handsfreeStart
+    case handsfreeStop
+    case setCursorHidden(Bool)
     case liveStart(provider: String?, speak: Bool?)
     case liveStop
     case stop
@@ -166,6 +258,13 @@ enum PolarisCommand: Equatable, Sendable {
             return .confirmReply(id: id, approved: approved)
         case "talk_start": return .talkStart
         case "talk_end": return .talkEnd
+        case "handsfree_start": return .handsfreeStart
+        case "handsfree_stop": return .handsfreeStop
+        case "set_cursor_hidden":
+            guard let hidden = obj["hidden"]?.bool else {
+                throw DecodeError.invalidField("set_cursor_hidden requires bool 'hidden'")
+            }
+            return .setCursorHidden(hidden)
         case "live_start": return .liveStart(provider: obj["provider"]?.string, speak: obj["speak"]?.bool)
         case "live_stop": return .liveStop
         case "stop": return .stop
@@ -212,8 +311,195 @@ final class NDJSONWriter: @unchecked Sendable {
     }
 }
 
+/// Pure, deterministic voice-activity detector for hands-free auto-turn capture
+/// over 24 kHz mono Int16 little-endian PCM chunks.
+struct HandsFreeVAD: Equatable, Sendable {
+    enum State: Equatable, Sendable {
+        case idle
+        case speaking
+    }
+
+    enum Action: Equatable, Sendable {
+        case none
+        /// Speech onset detected: caller calls `beginTalk()` and streams each chunk in order.
+        case startUtterance([Data])
+        /// Ongoing speech: caller streams this chunk.
+        case continueUtterance(Data)
+        /// Speech ended (silence timeout or max utterance cap): caller streams optional chunk and calls `endAudio()`.
+        case endUtterance(Data?)
+    }
+
+    let sampleRate: Int
+    let preRollMs: Double
+    let onsetHoldMs: Double
+    let minSpeechMs: Double
+    let silenceEndMs: Double
+    let maxUtteranceMs: Double
+    let minNoiseFloor: Double
+    let maxNoiseFloor: Double
+    let initialNoiseFloor: Double
+    let noiseFloorAlpha: Double
+    let onsetMinRMS: Double
+    let onsetMultiplier: Double
+    let continueMinRMS: Double
+    let continueMultiplier: Double
+
+    private(set) var state: State = .idle
+    private(set) var noiseFloor: Double
+    private var preRoll: [Data] = []
+    private var preRollDurationMs: Double = 0
+    private var onsetBuffer: [Data] = []
+    private var onsetMs: Double = 0
+    private var speechMs: Double = 0
+    private var silenceMs: Double = 0
+    private var utteranceMs: Double = 0
+
+    init(
+        sampleRate: Int = 24_000,
+        preRollMs: Double = 320,
+        onsetHoldMs: Double = 100,
+        minSpeechMs: Double = 200,
+        silenceEndMs: Double = 750,
+        maxUtteranceMs: Double = 30_000,
+        minNoiseFloor: Double = 0.002,
+        maxNoiseFloor: Double = 0.04,
+        initialNoiseFloor: Double = 0.005,
+        noiseFloorAlpha: Double = 0.05,
+        onsetMinRMS: Double = 0.015,
+        onsetMultiplier: Double = 2.8,
+        continueMinRMS: Double = 0.010,
+        continueMultiplier: Double = 2.0
+    ) {
+        self.sampleRate = sampleRate
+        self.preRollMs = preRollMs
+        self.onsetHoldMs = onsetHoldMs
+        self.minSpeechMs = minSpeechMs
+        self.silenceEndMs = silenceEndMs
+        self.maxUtteranceMs = maxUtteranceMs
+        self.minNoiseFloor = minNoiseFloor
+        self.maxNoiseFloor = maxNoiseFloor
+        self.initialNoiseFloor = min(maxNoiseFloor, max(minNoiseFloor, initialNoiseFloor))
+        self.noiseFloorAlpha = noiseFloorAlpha
+        self.onsetMinRMS = onsetMinRMS
+        self.onsetMultiplier = onsetMultiplier
+        self.continueMinRMS = continueMinRMS
+        self.continueMultiplier = continueMultiplier
+        self.noiseFloor = self.initialNoiseFloor
+    }
+
+    var onsetThreshold: Double { max(onsetMinRMS, noiseFloor * onsetMultiplier) }
+    var continueThreshold: Double { max(continueMinRMS, noiseFloor * continueMultiplier) }
+
+    mutating func reset() {
+        state = .idle
+        noiseFloor = initialNoiseFloor
+        preRoll.removeAll()
+        preRollDurationMs = 0
+        onsetBuffer.removeAll()
+        onsetMs = 0
+        speechMs = 0
+        silenceMs = 0
+        utteranceMs = 0
+    }
+
+    static func chunkRMS(_ chunk: Data) -> Double {
+        let count = chunk.count / 2
+        guard count > 0 else { return 0 }
+        var sum = 0.0
+        chunk.withUnsafeBytes { raw in
+            for i in 0..<count {
+                let lo = UInt16(raw[i * 2])
+                let hi = UInt16(raw[i * 2 + 1])
+                let sample = Int16(bitPattern: lo | (hi << 8))
+                let f = Double(sample) / 32768.0
+                sum += f * f
+            }
+        }
+        return (sum / Double(count)).squareRoot()
+    }
+
+    func durationMs(of chunk: Data) -> Double {
+        let samples = chunk.count / 2
+        guard samples > 0, sampleRate > 0 else { return 0 }
+        return Double(samples) / Double(sampleRate) * 1000.0
+    }
+
+    private mutating func pushPreRoll(_ chunk: Data) {
+        let dur = durationMs(of: chunk)
+        preRoll.append(chunk)
+        preRollDurationMs += dur
+        while preRollDurationMs > preRollMs + 0.001, preRoll.count > 1 {
+            let removed = preRoll.removeFirst()
+            preRollDurationMs -= durationMs(of: removed)
+        }
+    }
+
+    private mutating func updateNoiseFloor(_ rms: Double) {
+        let next = noiseFloor * (1.0 - noiseFloorAlpha) + rms * noiseFloorAlpha
+        noiseFloor = min(maxNoiseFloor, max(minNoiseFloor, next))
+    }
+
+    mutating func process(_ chunk: Data) -> Action {
+        let dur = durationMs(of: chunk)
+        guard dur > 0 else { return .none }
+        let rms = Self.chunkRMS(chunk)
+
+        switch state {
+        case .idle:
+            if rms > onsetThreshold {
+                onsetBuffer.append(chunk)
+                onsetMs += dur
+                if onsetMs >= onsetHoldMs {
+                    let chunks = preRoll + onsetBuffer
+                    preRoll.removeAll()
+                    preRollDurationMs = 0
+                    onsetBuffer.removeAll()
+                    state = .speaking
+                    speechMs = onsetMs
+                    utteranceMs = onsetMs
+                    silenceMs = 0
+                    onsetMs = 0
+                    return .startUtterance(chunks)
+                }
+                return .none
+            } else {
+                if !onsetBuffer.isEmpty {
+                    for c in onsetBuffer { pushPreRoll(c) }
+                    onsetBuffer.removeAll()
+                    onsetMs = 0
+                }
+                pushPreRoll(chunk)
+                updateNoiseFloor(rms)
+                return .none
+            }
+
+        case .speaking:
+            utteranceMs += dur
+            if rms > continueThreshold {
+                speechMs += dur
+                silenceMs = 0
+            } else {
+                silenceMs += dur
+            }
+            let hitMax = utteranceMs >= maxUtteranceMs
+            let hitSilence = silenceMs >= silenceEndMs && speechMs >= minSpeechMs
+            let hitShortSilenceTimeout = silenceMs >= silenceEndMs * 2
+            if hitMax || hitSilence || hitShortSilenceTimeout {
+                state = .idle
+                speechMs = 0
+                silenceMs = 0
+                utteranceMs = 0
+                return .endUtterance(chunk)
+            }
+            return .continueUtterance(chunk)
+        }
+    }
+}
+
 /// Headless NDJSON bridge wrapping `ClientSession(config: ..., overlay: nil)`.
 final class PolarisBridge {
+    private static let vadTranscribeTimeoutS: TimeInterval = 8.0
+
     let writer: NDJSONWriter
     private(set) var brainURL: URL
     private let ownerToken: String?
@@ -222,6 +508,12 @@ final class PolarisBridge {
     private var mic: MicrophoneStreaming?
     private var micEnabled = true
     private var liveActive = false
+    private var talkActive = false
+    private var handsfreeActive = false
+    private var vad = HandsFreeVAD()
+    private var vadTranscribing = false
+    private var vadTranscribeDeadline: TimeInterval = 0
+    private let vadLock = NSLock()
     private var audioSeq: UInt32 = 0
     private let audioSeqLock = NSLock()
     private var pendingCommands: [PolarisCommand] = []
@@ -232,9 +524,11 @@ final class PolarisBridge {
     private var oneShotCapturer: ScreenCapturer?
 
     var makeMic: () -> MicrophoneStreaming = { MicStreamer() }
+    var defaultOnDeviceSpeech: OnDeviceRecognizer? = AppleOnDeviceSpeech()
     var cursorControl: (Bool) -> Void = { CursorGuard.setHidden($0) }
     var doctorCheck: () -> [String: JSONValue] = { PolarisBridge.defaultDoctor() }
     var sessionFactory: (SessionConfig) -> ClientSession = { ClientSession(config: $0, overlay: nil) }
+    var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     var onExit: () -> Void = { exit(0) }
     var autoStartSession = true
 
@@ -293,6 +587,8 @@ final class PolarisBridge {
         switch cmd {
         case .configure(let p):
             applyConfigure(p)
+        case .setCursorHidden(let hidden):
+            cursorControl(hidden)
         case .doctor(let reqId):
             var fields = doctorCheck()
             if let reqId { fields["reqId"] = .string(reqId) }
@@ -303,7 +599,7 @@ final class PolarisBridge {
             runAct(reqId: reqId, lines: lines)
         case .quit:
             shutdown()
-        case .sendText, .setMemory, .confirmReply, .talkStart, .talkEnd, .liveStart, .liveStop, .stop, .resume:
+        case .sendText, .setMemory, .confirmReply, .talkStart, .talkEnd, .handsfreeStart, .handsfreeStop, .liveStart, .liveStop, .stop, .resume:
             guard let s = session else {
                 writer.emit("error", fields: [
                     "code": .string("not_configured"),
@@ -328,22 +624,66 @@ final class PolarisBridge {
         case .confirmReply(let id, let approved):
             s.replyConfirm(id: id, approved: approved)
         case .talkStart:
+            vadLock.withLock {
+                handsfreeActive = false
+                talkActive = true
+                vad.reset()
+                vadTranscribing = false
+                vadTranscribeDeadline = 0
+            }
             s.beginTalk()
             startMic(on: s)
         case .talkEnd:
-            if !liveActive { stopMic() }
+            let shouldStopMic = vadLock.withLock { !liveActive && !handsfreeActive }
+            if shouldStopMic { stopMic() }
+            vadLock.withLock { talkActive = false }
             s.endAudio()
+        case .handsfreeStart:
+            vadLock.withLock {
+                handsfreeActive = true
+                talkActive = false
+                vad.reset()
+                vadTranscribing = false
+                vadTranscribeDeadline = 0
+            }
+            startMic(on: s)
+        case .handsfreeStop:
+            let shouldStopMic = vadLock.withLock { () -> Bool in
+                handsfreeActive = false
+                vad.reset()
+                vadTranscribing = false
+                vadTranscribeDeadline = 0
+                return !liveActive && !talkActive
+            }
+            if shouldStopMic { stopMic() }
         case .liveStart(let provider, let speak):
             if let speak { s.speakLive = speak }
-            liveActive = true
+            vadLock.withLock {
+                liveActive = true
+                handsfreeActive = false
+                talkActive = false
+                vad.reset()
+                vadTranscribing = false
+                vadTranscribeDeadline = 0
+            }
             s.startLive(provider: provider)
             startMic(on: s)
         case .liveStop:
-            liveActive = false
-            stopMic()
+            let shouldStopMic = vadLock.withLock { () -> Bool in
+                liveActive = false
+                return !handsfreeActive && !talkActive
+            }
+            if shouldStopMic { stopMic() }
             s.stopLive()
         case .stop:
-            liveActive = false
+            vadLock.withLock {
+                liveActive = false
+                handsfreeActive = false
+                talkActive = false
+                vad.reset()
+                vadTranscribing = false
+                vadTranscribeDeadline = 0
+            }
             stopMic()
             s.userStop()
         case .resume:
@@ -357,7 +697,16 @@ final class PolarisBridge {
         if let hide = p.hideSystemCursor { cursorControl(hide) }
         if let micOn = p.mic {
             micEnabled = micOn
-            if !micOn { stopMic() }
+            if !micOn {
+                vadLock.withLock {
+                    handsfreeActive = false
+                    talkActive = false
+                    vad.reset()
+                    vadTranscribing = false
+                    vadTranscribeDeadline = 0
+                }
+                stopMic()
+            }
         }
         let nextMode = p.mode ?? config.mode
         let nextConsent = p.driveConsent ?? config.driveConsent
@@ -395,6 +744,7 @@ final class PolarisBridge {
         next.confirmations = p.confirmations ?? config.confirmations
         next.sendsMicrophone = micEnabled
         next.flyToTargets = true
+        next.onDeviceSpeech = defaultOnDeviceSpeech
         if let cap = p.captureEnabled { next.captureEnabled = cap }
         if let fps = p.fps { next.capture.maxFPS = fps }
         if let speak = p.speakLive { next.speakLive = speak }
@@ -414,8 +764,16 @@ final class PolarisBridge {
             if let speak = p.speakLive { s.speakLive = speak }
             return
         }
+        vadLock.withLock {
+            liveActive = false
+            handsfreeActive = false
+            talkActive = false
+            vad.reset()
+            vadTranscribing = false
+            vadTranscribeDeadline = 0
+        }
         stopMic()
-        liveActive = false
+        mic = nil
         pendingCommands.removeAll()
         session?.close()
         let s = sessionFactory(config)
@@ -448,6 +806,7 @@ final class PolarisBridge {
             self.writer.emit("error", fields: ["code": .string("disconnected"), "message": .string(why)])
         }
         s.events.label = { [weak self] l in
+            self?.clearVadTranscribing()
             var f: [String: JSONValue] = ["label": .string(l.label)]
             if let d = l.detail { f["detail"] = .string(d) }
             self?.writer.emit("label", fields: f)
@@ -487,6 +846,7 @@ final class PolarisBridge {
             self?.writer.emit("say", fields: ["text": .string(text)])
         }
         s.events.liveTranscript = { [weak self] t in
+            self?.clearVadTranscribing()
             var f: [String: JSONValue] = ["role": .string(t.role), "text": .string(t.text)]
             if let fin = t.final { f["final"] = .bool(fin) }
             self?.writer.emit("transcript", fields: f)
@@ -528,6 +888,7 @@ final class PolarisBridge {
             self?.writer.emit("usage", fields: f)
         }
         s.events.error = { [weak self] e in
+            self?.clearVadTranscribing()
             self?.writer.emit("error", fields: ["code": .string(e.code), "message": .string(e.message)])
         }
         s.events.frame = { [weak self] f in
@@ -535,19 +896,80 @@ final class PolarisBridge {
         }
     }
 
+    private func sendAudioChunk(_ chunk: Data, on s: ClientSession) {
+        let seq = audioSeqLock.withLock { () -> UInt32 in
+            audioSeq &+= 1
+            return audioSeq
+        }
+        s.sendAudio(chunk, seq: seq)
+    }
+
+    private func clearVadTranscribing() {
+        vadLock.withLock {
+            vadTranscribing = false
+            vadTranscribeDeadline = 0
+        }
+    }
+
+    private func handleMicChunk(_ chunk: Data, on s: ClientSession) {
+        enum ChunkRoute {
+            case passthrough
+            case handsfree(HandsFreeVAD.Action)
+            case drop
+        }
+        let route: ChunkRoute = vadLock.withLock {
+            if handsfreeActive {
+                if vadTranscribing {
+                    if now() >= vadTranscribeDeadline {
+                        vadTranscribing = false
+                        vadTranscribeDeadline = 0
+                    } else {
+                        return .drop
+                    }
+                }
+                let action = vad.process(chunk)
+                if case .endUtterance = action {
+                    vadTranscribing = true
+                    vadTranscribeDeadline = now() + Self.vadTranscribeTimeoutS
+                }
+                return .handsfree(action)
+            }
+            if liveActive || talkActive {
+                return .passthrough
+            }
+            return .drop
+        }
+
+        switch route {
+        case .passthrough:
+            sendAudioChunk(chunk, on: s)
+        case .handsfree(let action):
+            switch action {
+            case .none:
+                break
+            case .startUtterance(let chunks):
+                s.beginTalk()
+                for c in chunks { sendAudioChunk(c, on: s) }
+            case .continueUtterance(let c):
+                sendAudioChunk(c, on: s)
+            case .endUtterance(let finalChunk):
+                if let c = finalChunk { sendAudioChunk(c, on: s) }
+                s.endAudio()
+            }
+        case .drop:
+            break
+        }
+    }
+
     private func startMic(on s: ClientSession) {
         guard micEnabled else { return }
         if mic == nil {
             let m = makeMic()
-            m.onChunk = { [weak self, weak s] chunk in
-                guard let self, let s else { return }
-                let seq = self.audioSeqLock.withLock { () -> UInt32 in
-                    self.audioSeq &+= 1
-                    return self.audioSeq
-                }
-                s.sendAudio(chunk, seq: seq)
+            m.onChunk = { [weak self] chunk in
+                guard let self, let active = self.session else { return }
+                self.handleMicChunk(chunk, on: active)
             }
-            m.onLevel = { [weak s] level in s?.reportMicLevel(level) }
+            m.onLevel = { [weak self] level in self?.session?.reportMicLevel(level) }
             mic = m
         }
         do {
@@ -708,6 +1130,14 @@ final class PolarisBridge {
     func shutdown() {
         oneShotCapturer?.stop()
         oneShotCapturer = nil
+        vadLock.withLock {
+            liveActive = false
+            handsfreeActive = false
+            talkActive = false
+            vad.reset()
+            vadTranscribing = false
+            vadTranscribeDeadline = 0
+        }
         stopMic()
         cursorControl(false)
         session?.close()

@@ -50,8 +50,9 @@ def _listen(cfg, monkeypatch, stt=None, start=None, capsys=None):
         return events, s.last_error
 
     events, last_error = asyncio.run(run())
-    assert len(events) == 1 and events[0][0] == "error", events
-    return events[0][1], last_error
+    errs = [data for kind, data in events if kind == "error"]
+    assert len(errs) == 1, events
+    return errs[0], last_error
 
 
 class _Raises:
@@ -174,7 +175,9 @@ def test_task_start_and_stop_failures_fit(monkeypatch):
         await s.close()
         return events
 
-    (kind, data), *_ = asyncio.run(run_stop())
+    errs = [data for kind, data in asyncio.run(run_stop()) if kind == "error"]
+    assert len(errs) == 1
+    data = errs[0]
     assert data["message"] == "Heard stop. Could not stop the task." and len(data["message"]) <= LIMIT
 
 
