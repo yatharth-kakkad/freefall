@@ -351,3 +351,13 @@ def test_owner_verified_session_steers_active_task_instead_of_busy_error():
         await sess.close()
 
     asyncio.run(run())
+
+
+def test_openai_responses_adds_low_reasoning_and_headroom_for_gpt6_luna():
+    from freefall.providers.openai_responses import THINKING_HEADROOM, _is_reasoning_model
+
+    assert _is_reasoning_model("gpt-6-luna") is True
+    assert _is_reasoning_model("gpt-5.4-mini") is True
+    assert _is_reasoning_model("o3-mini") is True
+    assert _is_reasoning_model("gpt-4o") is False
+    assert THINKING_HEADROOM == 2048

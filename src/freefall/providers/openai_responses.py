@@ -27,6 +27,17 @@ def inputs(messages, images):
     return items
 
 
+# OpenAI reasoning models (gpt-5*, gpt-6*, o1*, o3*, o4*) count reasoning tokens
+# against max_output_tokens. Mirroring gemini.py's THINKING_HEADROOM, cap effort
+# to "low" and give reasoning models headroom so planner turns never return no text.
+THINKING_HEADROOM = 2048
+
+
+def _is_reasoning_model(model: str) -> bool:
+    low = (model or "").strip().lower()
+    return low.startswith(("gpt-6", "gpt-5", "o1", "o3", "o4"))
+
+
 class OpenAIResponses:
     supports_images = True
     supports_audio_in = False
@@ -39,13 +50,16 @@ class OpenAIResponses:
 
     async def stream(self, messages: list[Message], *, images=(), tools=(), max_tokens=800):
         self.timing = StreamTiming()
+        reasoning = _is_reasoning_model(self.model)
         body = {
             "model": self.model,
             "input": inputs(messages, images),
             "stream": True,
             "store": False,
-            "max_output_tokens": max_tokens,
+            "max_output_tokens": max_tokens + THINKING_HEADROOM if reasoning else max_tokens,
         }
+        if reasoning:
+            body["reasoning"] = {"effort": "low"}
         if tools:
             body["tools"] = [{"type": "function", **asdict(t)} for t in tools]
         key = self.api_key or os.environ.get("OPENAI_API_KEY")

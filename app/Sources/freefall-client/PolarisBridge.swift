@@ -845,6 +845,13 @@ final class PolarisBridge {
         s.events.say = { [weak self] text in
             self?.writer.emit("say", fields: ["text": .string(text)])
         }
+        s.events.liveState = { [weak self] ls in
+            var f: [String: JSONValue] = ["on": .bool(ls.on)]
+            if let p = ls.provider { f["provider"] = .string(p) }
+            if let fps = ls.fps { f["fps"] = .number(fps) }
+            if let err = ls.error { f["error"] = .string(err) }
+            self?.writer.emit("live_state", fields: f)
+        }
         s.events.liveTranscript = { [weak self] t in
             self?.clearVadTranscribing()
             var f: [String: JSONValue] = ["role": .string(t.role), "text": .string(t.text)]
